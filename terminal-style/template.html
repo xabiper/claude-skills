@@ -1,0 +1,262 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Terminal style</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #060407; }
+  canvas { display: block; width: 100vw; height: 100vh; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+/* =====================================================================================
+   TERMINAL STYLE: a 3D object drawn with text characters, like an old green-screen
+   terminal, with a soft screen glow, scanlines and a blinking prompt.
+
+   How it works (the engine below does all of this every frame):
+   1. The object is built ONCE as a cloud of points on its surface. Each point has a
+      position, a normal (which way the surface faces), a material id and a "tone".
+   2. Every frame, the points are rotated and projected onto a grid of character cells.
+   3. A z-buffer keeps only the point nearest to you in each cell.
+   4. Each cell is lit (normal . light direction) and gets a character from a ramp,
+      dark to bright: " .,-~:;=!*#$@". Brighter surfaces get denser characters.
+   5. Each cell gets a color from scene.color(material, light, tone). Colors are rounded
+      to a few steps so cells can be drawn in batches, one fillStyle per color.
+   6. The text is drawn on its own canvas, then composited: dark background, a cheap
+      bloom (the text shrunk 4x and stretched back, added on top), the sharp text,
+      and a pre-drawn CRT layer (scanlines + vignette), plus a prompt line with a cursor.
+
+   To make something new, add a scene to SCENES (or replace one). Pick one with ?scene=name.
+   ===================================================================================== */
+
+/* ---------------- shape helpers (use these inside a scene's build) ---------------- */
+const TAU = Math.PI * 2;
+const rand = (a, b) => a + Math.random() * (b - a);
+
+// Samples a parametric surface f(u, v) -> [x, y, z] and works out the normals for you.
+// add(x, y, z, nx, ny, nz, material, tone) is passed into build().
+// tone(u, v) is any 0..1 number you want to color by (distance from center, height...).
+// The normal comes out on one side of the surface; if your shape looks dark where it should be
+// lit, pass flip: true.
+function surface(add, f, { u = [0, 1], v = [0, 1], du = 0.01, dv = 0.01, material = 0, tone = () => 0, skip = null, flip = false } = {}) {
+  const e = 1e-3;
+  for (let a = u[0]; a <= u[1] + 1e-9; a += du) {
+    for (let b = v[0]; b <= v[1] + 1e-9; b += dv) {
+      if (skip && skip(a, b)) continue;
+      const p = f(a, b), pu = f(a + e, b), pv = f(a, b + e);
+      const tu = [pu[0] - p[0], pu[1] - p[1], pu[2] - p[2]], tv = [pv[0] - p[0], pv[1] - p[1], pv[2] - p[2]];
+      let nx = tu[1] * tv[2] - tu[2] * tv[1], ny = tu[2] * tv[0] - tu[0] * tv[2], nz = tu[0] * tv[1] - tu[1] * tv[0];
+      const l = (Math.hypot(nx, ny, nz) || 1) * (flip ? -1 : 1);
+      add(p[0], p[1], p[2], nx / l, ny / l, nz / l, material, tone(a, b));
+    }
+  }
+}
+// A solid sphere's surface (normals point out).
+function sphere(add, cx, cy, cz, r, opts = {}) {
+  surface(add, (a, b) => [cx + r * Math.sin(b) * Math.cos(a), cy + r * Math.sin(b) * Math.sin(a), cz + r * Math.cos(b)],
+    { u: [0, TAU], v: [0.001, Math.PI], du: opts.du || 0.06, dv: opts.dv || 0.06, flip: true, ...opts });
+}
+// A torus (donut) lying in the x-y plane.
+function torus(add, R, r, opts = {}) {
+  surface(add, (a, b) => [(R + r * Math.cos(b)) * Math.cos(a), (R + r * Math.cos(b)) * Math.sin(a), r * Math.sin(b)],
+    { u: [0, TAU], v: [0, TAU], du: opts.du || 0.03, dv: opts.dv || 0.07, ...opts });
+}
+// Rounds a value to steps (keeps the number of distinct colors small, which keeps it fast).
+const step = (x, s) => Math.round(x / s) * s;
+
+/* ---------------- scenes ---------------- */
+const SCENES = {
+  // One cherry blossom: five cupped, notched petals, a center and stamens with yellow tips.
+  sakura: {
+    prompt: "~/sakura $ ./bloom --spin",
+    background: "#060407", promptColor: "rgba(255,170,200,.35)",
+    size: 0.42,                       // how big on screen (fraction of the smaller side)
+    light: [-0.5, 0.55, -0.67],       // from the upper left, toward you
+    thin: [0],                        // materials that are thin sheets (both sides visible)
+    motion: (t) => ({ tilt: 0.6 + 0.3 * Math.sin(t * 0.45), spin: t * 0.5, sway: 0.35 * Math.sin(t * 0.31) }),
+    build(add) {
+      // petal: s = 0 at the center, 1 at the tip; v = -1..1 across
+      const petal = (s, v) => {
+        const hw = 0.44 * Math.pow(Math.sin(Math.PI * Math.min(1, s * 0.62 + 0.04)), 1.1) * Math.pow(s, 0.35);
+        const x = 0.06 + s * 0.94, y = v * hw;
+        const z = 0.30 * x * x + 0.18 * v * v * s - 0.06 * s * s * Math.cos(v * Math.PI); // cupped, edges curl up
+        return [x, y, z];
+      };
+      for (let k = 0; k < 5; k++) {
+        const phi = (k * TAU) / 5 + Math.PI / 2, c = Math.cos(phi), sn = Math.sin(phi), tw = rand(-0.06, 0.06);
+        surface((x, y, z, nx, ny, nz, m, tone) => add(x * c - y * sn, x * sn + y * c, z + tw * x, nx * c - ny * sn, nx * sn + ny * c, nz, m, tone),
+          petal, { u: [0.02, 1], v: [-1, 1], du: 0.008, dv: 0.016, material: 0, tone: (s) => s,
+            skip: (s, v) => s > 1 - 0.13 * Math.max(0, 1 - Math.abs(v) / 0.28) }); // the little V notch at the tip
+      }
+      for (let r = 0; r < 0.16; r += 0.012) for (let a = 0; a < TAU; a += 0.12) add(Math.cos(a) * r, Math.sin(a) * r, 0.06 + 0.1 * r, 0, 0, 1, 3, 0);
+      for (let i = 0; i < 26; i++) {
+        const a = (i / 26) * TAU + rand(-0.08, 0.08), L = rand(0.3, 0.42);
+        for (let q = 0; q <= 1; q += 0.025) add(Math.cos(a) * L * q, Math.sin(a) * L * q, 0.08 + 0.34 * q - 0.1 * q * q, -Math.cos(a) * 0.4, -Math.sin(a) * 0.4, 0.9, 1, q);
+        sphere(add, Math.cos(a) * L, Math.sin(a) * L, 0.32, 0.028, { material: 2, du: 0.5, dv: 0.5 });
+      }
+      return { flipZ: true }; // the open side of the flower faces you
+    },
+    color(m, L, tone) {
+      if (m === 0) return `hsl(${step(342 - tone * 6, 2)},${step(78 - tone * 20, 4)}%,${step(26 + L * 58 + tone * 10, 4)}%)`; // petals
+      if (m === 1) return `hsl(340,45%,${step(55 + L * 35, 5)}%)`;  // filaments
+      if (m === 2) return `hsl(44,95%,${step(45 + L * 40, 5)}%)`;   // pollen
+      return `hsl(345,70%,${step(20 + L * 30, 5)}%)`;               // center
+    },
+  },
+
+  // The classic spinning ASCII donut, with a pink glaze.
+  donut: {
+    prompt: "~/bakery $ ./donut",
+    background: "#05060a", promptColor: "rgba(160,220,255,.35)",
+    size: 0.36, light: [0, 0.7, -0.7], thin: [],
+    motion: (t) => ({ tilt: 0.5 + 0.35 * Math.sin(t * 0.4), spin: t * 0.8, sway: 0.4 * Math.sin(t * 0.27) }),
+    build(add) {
+      torus((x, y, z, nx, ny, nz, m, tone) => add(x, y, z, nx, ny, nz, z > -0.12 - 0.05 * Math.sin(Math.atan2(y, x) * 7) ? 0 : 1, tone),
+        0.7, 0.32, { tone: (a, b) => (Math.sin(b) + 1) / 2 });
+      for (let i = 0; i < 90; i++) { // sprinkles
+        const a = rand(0, TAU), b = rand(0.3, 2.8), R = 0.7 + 0.32 * Math.cos(b);
+        add(R * Math.cos(a), R * Math.sin(a), -0.33 * Math.sin(b), Math.cos(b) * Math.cos(a), Math.cos(b) * Math.sin(a), -Math.sin(b), 2, (i % 4) / 4);
+      }
+    },
+    color(m, L, tone) {
+      if (m === 1) return `hsl(330,80%,${step(40 + L * 45, 5)}%)`;                     // glaze
+      if (m === 2) return `hsl(${[50, 190, 120, 280][Math.round(tone * 4) % 4]},90%,${step(50 + L * 30, 10)}%)`; // sprinkles
+      return `hsl(32,70%,${step(28 + L * 45, 5)}%)`;                                     // dough
+    },
+  },
+
+  // A planet: oceans and land, lit from one side, slowly turning.
+  globe: {
+    prompt: "~/earth $ ./orbit",
+    background: "#03060a", promptColor: "rgba(120,255,170,.35)",
+    size: 0.4, light: [-0.6, 0.3, -0.75], thin: [],
+    motion: (t) => ({ tilt: 1.75, spin: t * 0.35, sway: 0.25 }),
+    build(add) {
+      // land from a few overlapping sine bumps (made up continents)
+      const land = (a, b) => Math.sin(a * 3 + 1) * Math.sin(b * 4) + 0.6 * Math.sin(a * 5 + b * 2) + 0.4 * Math.cos(a * 2 - b * 6) > 0.55;
+      surface((x, y, z, nx, ny, nz, m, tone) => add(x, y, z, nx, ny, nz, m, tone),
+        (a, b) => [0.8 * Math.sin(b) * Math.cos(a), 0.8 * Math.sin(b) * Math.sin(a), 0.8 * Math.cos(b)],
+        { u: [0, TAU], v: [0.001, Math.PI], du: 0.025, dv: 0.025, flip: true, tone: (a, b) => (land(a, b) ? 1 : 0) + (Math.abs(Math.cos(b)) > 0.88 ? 2 : 0) });
+    },
+    color(m, L, tone) {
+      if (tone >= 2) return `hsl(200,20%,${step(60 + L * 35, 5)}%)`;      // ice caps
+      if (tone >= 1) return `hsl(125,55%,${step(22 + L * 45, 5)}%)`;      // land
+      return `hsl(210,75%,${step(18 + L * 45, 5)}%)`;                     // ocean
+    },
+  },
+};
+
+/* =====================================================================================
+   ENGINE: you shouldn't need to change anything below to make a new scene.
+   ===================================================================================== */
+(function () {
+  const name = new URLSearchParams(location.search).get("scene") || "sakura";
+  const scene = SCENES[name] || SCENES.sakura;
+  const CHAR = 11;                        // letter size in px (row height)
+  const RAMP = ".,-~:;=!*#$@";            // dark -> bright
+  const FONT = `"JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace`;
+
+  // build the point cloud once: [x, y, z, nx, ny, nz, material, tone] per point
+  const P = [];
+  const res = scene.build((x, y, z, nx, ny, nz, m, tone) => P.push(x, y, z, nx, ny, nz, m, tone)) || {};
+  if (res.flipZ) for (let i = 0; i < P.length; i += 8) { P[i + 2] = -P[i + 2]; P[i + 5] = -P[i + 5]; }
+  const pts = new Float32Array(P);
+  const thin = new Set(scene.thin || []);
+  const ll = Math.hypot(...scene.light), light = scene.light.map((v) => v / ll);
+
+  const cv = document.getElementById("c"), ctx = cv.getContext("2d");
+  let W, H, dpr, cols, rows, cw, zbuf, lum, mat, tone, text, tctx, small, sctx, crt;
+
+  function resize() {
+    dpr = Math.min(2, devicePixelRatio || 1);
+    W = innerWidth; H = innerHeight;
+    cv.width = W * dpr; cv.height = H * dpr;
+    cw = CHAR * 0.6; cols = Math.floor(W / cw); rows = Math.floor(H / CHAR);
+    zbuf = new Float32Array(cols * rows); lum = new Float32Array(cols * rows);
+    mat = new Uint8Array(cols * rows); tone = new Float32Array(cols * rows);
+    // the text gets its own canvas (sharp at the screen's pixel density)
+    text = document.createElement("canvas"); text.width = W * dpr; text.height = H * dpr;
+    tctx = text.getContext("2d"); tctx.scale(dpr, dpr);
+    small = document.createElement("canvas"); small.width = Math.ceil(W / 4); small.height = Math.ceil(H / 4);
+    sctx = small.getContext("2d");
+    // CRT layer, drawn once: scanlines + vignette
+    crt = document.createElement("canvas"); crt.width = W * dpr; crt.height = H * dpr;
+    const x = crt.getContext("2d"); x.scale(dpr, dpr);
+    x.fillStyle = "rgba(0,0,0,.18)";
+    for (let y = 0; y < H; y += 3) x.fillRect(0, y, W, 1);
+    const g = x.createRadialGradient(W / 2, H / 2, Math.min(W, H) * 0.3, W / 2, H / 2, Math.hypot(W, H) * 0.6);
+    g.addColorStop(0, "rgba(0,0,0,0)"); g.addColorStop(1, "rgba(0,0,0,.7)");
+    x.fillStyle = g; x.fillRect(0, 0, W, H);
+  }
+
+  function frame(t) {
+    zbuf.fill(0); mat.fill(255);
+    const { tilt, spin, sway } = scene.motion(t);
+    const cA = Math.cos(tilt), sA = Math.sin(tilt), cB = Math.cos(spin), sB = Math.sin(spin), cC = Math.cos(sway), sC = Math.sin(sway);
+    const K2 = 3.4;                                                     // camera distance
+    const S = Math.min(cols * scene.size, rows * 1.3 * scene.size) * K2; // projection scale
+    const cx = cols / 2, cy = rows / 2;
+    for (let i = 0; i < pts.length; i += 8) {
+      // spin (around z), tilt (around x), sway (around y), for the point and its normal
+      let x = pts[i] * cB - pts[i + 1] * sB, y = pts[i] * sB + pts[i + 1] * cB, z = pts[i + 2];
+      let nx = pts[i + 3] * cB - pts[i + 4] * sB, ny = pts[i + 3] * sB + pts[i + 4] * cB, nz = pts[i + 5];
+      let y2 = y * cA - z * sA, z2 = y * sA + z * cA; y = y2; z = z2;
+      y2 = ny * cA - nz * sA; z2 = ny * sA + nz * cA; ny = y2; nz = z2;
+      let x2 = x * cC + z * sC; z2 = -x * sC + z * cC; x = x2; z = z2;
+      x2 = nx * cC + nz * sC; z2 = -nx * sC + nz * cC; nx = x2; nz = z2;
+      const ooz = 1 / (z + K2);                                         // perspective (1 / depth)
+      // characters are about twice as tall as wide, so squash y by 0.55
+      const col = (cx + S * x * ooz) | 0, row = (cy - S * y * ooz * 0.55) | 0;
+      if (col < 0 || row < 0 || col >= cols || row >= rows) continue;
+      const idx = row * cols + col;
+      if (ooz <= zbuf[idx]) continue;                                   // something nearer is already there
+      zbuf[idx] = ooz;
+      const m = pts[i + 6];
+      let back = 1;
+      if (nz > 0 && thin.has(m)) { nx = -nx; ny = -ny; nz = -nz; back = 0.55; } // the back of a thin sheet: a bit darker
+      const L = Math.max(0, nx * light[0] + ny * light[1] + nz * light[2]);
+      lum[idx] = Math.min(1, (0.12 + 0.88 * L) * back);                 // a little ambient so nothing is pure black
+      mat[idx] = m; tone[idx] = pts[i + 7];
+    }
+    // group cells by color so each color is set once
+    const groups = new Map();
+    for (let idx = 0; idx < mat.length; idx++) {
+      if (mat[idx] === 255) continue;
+      const L = lum[idx], color = scene.color(mat[idx], L, tone[idx]);
+      const ch = RAMP[Math.min(RAMP.length - 1, (L * RAMP.length) | 0)];
+      let g = groups.get(color);
+      if (!g) groups.set(color, (g = []));
+      g.push(idx, ch);
+    }
+    tctx.clearRect(0, 0, W, H);
+    tctx.font = `${CHAR}px ${FONT}`; tctx.textBaseline = "top";
+    for (const [color, list] of groups) {
+      tctx.fillStyle = color;
+      for (let j = 0; j < list.length; j += 2) tctx.fillText(list[j + 1], (list[j] % cols) * cw, ((list[j] / cols) | 0) * CHAR);
+    }
+    // composite: background, bloom, sharp text, CRT, prompt
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = scene.background; ctx.fillRect(0, 0, W, H);
+    sctx.clearRect(0, 0, small.width, small.height);
+    sctx.drawImage(text, 0, 0, small.width, small.height);
+    ctx.save(); ctx.globalAlpha = 0.35; ctx.globalCompositeOperation = "lighter"; ctx.imageSmoothingEnabled = true;
+    ctx.drawImage(small, 0, 0, W, H); ctx.restore();
+    ctx.drawImage(text, 0, 0, W, H);
+    ctx.drawImage(crt, 0, 0, W, H);
+    ctx.font = `12px ${FONT}`; ctx.textBaseline = "bottom"; ctx.fillStyle = scene.promptColor;
+    ctx.fillText(scene.prompt, 16, H - 14);
+    if (Math.floor(t * 2) % 2 === 0) ctx.fillRect(16 + ctx.measureText(scene.prompt + " ").width, H - 27, 7, 13);
+  }
+
+  resize();
+  let rt = 0;
+  addEventListener("resize", () => { clearTimeout(rt); rt = setTimeout(resize, 120); });
+  const start = performance.now();
+  (function loop(now) { frame((now - start) / 1000); requestAnimationFrame(loop); })(start);
+})();
+</script>
+</body>
+</html>
